@@ -31,22 +31,6 @@ function todayStr() {
 }
 
 // ---------------------------------------------------------------------------
-// Page helper: browse as guest, then check if content loaded
-// ---------------------------------------------------------------------------
-
-async function tryGuestBrowse(page) {
-  const guestBtn = await page.$('button:has-text("Browse as a guest")');
-  if (!guestBtn) return false;
-
-  await guestBtn.click();
-  await page.waitForURL('**/collections/weekly-savings', { timeout: 15000 }).catch(() => {});
-  await page.waitForTimeout(3000);
-
-  const problem = await page.$('text="There was a problem loading this page"');
-  return !problem;
-}
-
-// ---------------------------------------------------------------------------
 // Chrome cookie extraction (macOS Keychain + SQLite + AES-128-CBC)
 // ---------------------------------------------------------------------------
 
@@ -256,17 +240,11 @@ async function scrapePage(storageState) {
   console.log(`Navigating to ${WEEKLY_URL}...`);
   await page.goto(WEEKLY_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
-  // Try guest browsing if auth wall appears (fast path for pages that allow it)
   if (page.url().includes('?next=') || page.url().includes('/logon')) {
-    console.log('  Auth wall detected. Trying guest browsing...');
-    const worked = await tryGuestBrowse(page);
-    if (!worked) {
-      console.error('  Guest browsing failed — authentication required.');
-      console.error('  Delete browser-state.json and re-run to log in.');
-      await browser.close();
-      return [];
-    }
-    console.log('  Browsing as guest.');
+    console.error('  Auth wall detected — session may be expired or invalid.');
+    console.error('  Delete browser-state.json and re-run to create a fresh session.');
+    await browser.close();
+    return [];
   }
 
   // Verify content loaded
@@ -281,6 +259,7 @@ async function scrapePage(storageState) {
   console.log('Page loaded. Scrolling to load all items...');
   await page.waitForTimeout(2000);
 
+  // Scroll to trigger lazy loading. Count product images to know when done.
   let prevCount = 0;
   let stable = 0;
   const maxScrolls = 30;
@@ -292,10 +271,7 @@ async function scrapePage(storageState) {
     await page.waitForTimeout(1500);
 
     const currentCount = await page.evaluate(
-      () =>
-        document.querySelectorAll(
-          '[data-testid="item-card"], [class*="item-card"], [class*="product-card"], [class*="e-"]',
-        ).length,
+      () => document.querySelectorAll('img[src*="cloudfront"]').length,
     );
 
     if (currentCount === prevCount && currentCount > 0) {
@@ -317,77 +293,95 @@ async function scrapePage(storageState) {
     }
   }
 
-  console.log(`  Loaded approximately ${prevCount} product cards. Extracting...`);
+  console.log(`  Found ${prevCount} product images. Extracting...`);
 
   const products = await page.evaluate(() => {
+    const priceRe = /\$\s*\d+(?:[.]\d{2})?/;
     const items = [];
-    const selectors = [
-      '[data-testid="item-card"]',
-      '[class*="item-card"]',
-      '[class*="product-card"]',
-      '[class*="ItemCard"]',
-      'main a[href*="/product/"]',
-      '[role="listitem"]',
-    ];
-
-    let cards = [];
-    for (const sel of selectors) {
-      cards = [...document.querySelectorAll(sel)];
-      if (cards.length > 5) break;
-    }
-
-    if (cards.length === 0) {
-      cards = [...document.querySelectorAll('main img[src*="cloudfront"]')].map(
-        (img) => img.closest('a, div, li, article'),
-      );
-    }
-
     const seen = new Set();
 
-    for (const card of cards) {
-      const nameEl =
-        card.querySelector(
-          '[data-testid="item-name"], h2, h3, h4, [class*="name"], [class*="title"], [class*="description"]',
-        ) ||
-        card.querySelector('span:not([class*="price"]):not([class*="discount"])');
+    // Strategy: find product images, climb up to find the card container
+    const prodImgs = [...document.querySelectorAll('img[src*="cloudfront"]')].filter(
+      (img) => img.width > 80 && img.height > 80,
+    );
 
-      const name = nameEl?.textContent?.trim();
-      if (!name || name.length < 3 || seen.has(name)) continue;
+    for (const img of prodImgs) {
+      // Climb up to find a card-size container (at least this img's height tall)
+      let card = img;
+      for (let i = 0; i < 6; i++) {
+        const parent = card.parentElement;
+        if (!parent || parent === document.body) break;
+        // Stop when we hit a grid/list container that holds multiple cards
+        if (parent.children.length > 1 && parent.children.length < 100) {
+          card = parent;
+        } else {
+          break;
+        }
+      }
+      // Walk back to the nearest containing "card" div
+      card = img.closest('div') || img;
+      for (let i = 0; i < 4; i++) {
+        if (!card.parentElement || card.parentElement === document.body) break;
+        card = card.parentElement;
+      }
+
+      // Get the high-res image URL (strip size params if present)
+      let image = img.getAttribute('src') || '';
+      // Instacart image URLs often have size params; try to get original quality
+      const srcSet = img.getAttribute('srcset');
+      if (srcSet) {
+        const candidates = srcSet.split(',').map((s) => s.trim().split(' ')[0]);
+        const largest = candidates[candidates.length - 1];
+        if (largest) image = largest;
+      }
+
+      // Extract all text content within the card
+      const allText = card.textContent || '';
+
+      // Find prices
+      const prices = allText.match(priceRe) || [];
+
+      // The sale price is usually the last price mentioned
+      const price = prices.length > 0 ? prices[prices.length - 1] : null;
+      const originalPrice = prices.length > 1 ? prices[0] : null;
+
+      if (!price) continue;
+
+      // Find name: text that isn't a price
+      // Walk the card's text nodes to find the longest non-price text
+      const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT, null, false);
+      let longestText = '';
+      while (walker.nextNode()) {
+        const t = walker.currentNode.textContent.trim();
+        if (t && !priceRe.test(t) && t.length > longestText.length && t.length > 3 && t.length < 200) {
+          longestText = t;
+        }
+      }
+      const name = longestText || 'Unknown Item';
+
+      if (seen.has(name)) continue;
       seen.add(name);
 
-      const priceEl = card.querySelector(
-        '[data-testid="item-price"], [class*="price"]:not([class*="original"]):not([class*="was"]), [class*="Price"]',
-      );
-      const price = priceEl?.textContent?.trim() || null;
+      // Find discount: text with "%", "save", "off" near prices
+      const discountRe = /(\d+%\s*(?:off)?|save\s*\$\s*\d+(?:[.]\d{2})?|\$\s*\d+(?:[.]\d{2})?\s*off)/i;
+      const discountMatch = allText.match(discountRe);
+      const discount = discountMatch ? discountMatch[0] : null;
 
-      const originalEl = card.querySelector(
-        '[data-testid="item-original-price"], [class*="original"], [class*="was"], s, del, [class*="strikethrough"], [class*="prev"]',
-      );
-      const originalPrice = originalEl?.textContent?.trim() || null;
+      // Don't duplicate the sale price as original
+      const finalOriginal = originalPrice && originalPrice !== price ? originalPrice : null;
 
-      const imgEl =
-        card.querySelector('img[src*="cloudfront"], img[src*="instacart"]') ||
-        card.querySelector('img');
-      const image = imgEl?.getAttribute('src') || null;
+      // Find product link
+      const linkEl = card.querySelector('a[href*="/product/"]');
+      const link = linkEl ? linkEl.href : '';
 
-      const discountEl = card.querySelector(
-        '[class*="discount"], [class*="save"], [class*="off"], [class*="badge"], [class*="promo"]',
-      );
-      const discount = discountEl?.textContent?.trim() || null;
-
-      const linkEl = card.closest('a');
-      const link = linkEl?.href || '';
-
-      if (price) {
-        items.push({
-          name,
-          price,
-          originalPrice: originalPrice || null,
-          discount: discount || null,
-          image,
-          link,
-        });
-      }
+      items.push({
+        name,
+        price,
+        originalPrice: finalOriginal,
+        discount,
+        image,
+        link,
+      });
     }
 
     return items;

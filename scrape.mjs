@@ -31,6 +31,22 @@ function todayStr() {
 }
 
 // ---------------------------------------------------------------------------
+// Page helper: browse as guest, then check if content loaded
+// ---------------------------------------------------------------------------
+
+async function tryGuestBrowse(page) {
+  const guestBtn = await page.$('button:has-text("Browse as a guest")');
+  if (!guestBtn) return false;
+
+  await guestBtn.click();
+  await page.waitForURL('**/collections/weekly-savings', { timeout: 15000 }).catch(() => {});
+  await page.waitForTimeout(3000);
+
+  const problem = await page.$('text="There was a problem loading this page"');
+  return !problem;
+}
+
+// ---------------------------------------------------------------------------
 // Chrome cookie extraction (macOS Keychain + SQLite + AES-128-CBC)
 // ---------------------------------------------------------------------------
 
@@ -64,10 +80,6 @@ function decryptChromeValue(encryptedHex, rawKey) {
     }
   }
 
-  if (prefix === 'v11') {
-    return null;
-  }
-
   return null;
 }
 
@@ -80,6 +92,7 @@ function extractChromeCookies() {
   const key = getChromeKey();
   if (!key) {
     console.log('  Could not read Chrome encryption key from Keychain.');
+    console.log('  (When run from a terminal, macOS will prompt for Keychain access.)');
     return [];
   }
 
@@ -154,16 +167,18 @@ function cookiesToStorageState(cookies) {
 }
 
 // ---------------------------------------------------------------------------
-// Session bootstrap
+// Session bootstrap — three-tier: saved state > Chrome cookies > interactive
 // ---------------------------------------------------------------------------
 
 async function getOrCreateSession() {
+  // Tier 1: saved state from previous run
   if (existsSync(STATE_FILE)) {
-    console.log('Using saved browser session.');
+    console.log('Using saved browser session from browser-state.json');
     return JSON.parse(readFileSync(STATE_FILE, 'utf8'));
   }
 
-  console.log('No saved session. Trying Chrome cookie extraction...');
+  // Tier 2: extract Chrome cookies
+  console.log('No saved session. Extracting Costco cookies from Chrome...');
   const chromeCookies = extractChromeCookies();
 
   if (chromeCookies.length > 0) {
@@ -174,11 +189,13 @@ async function getOrCreateSession() {
     return state;
   }
 
-  console.log('\n  Could not extract cookies from Chrome.');
+  // Tier 3: interactive login
+  console.log('\n  Could not extract cookies from Chrome automatically.');
   console.log('  Opening visible browser for one-time login...\n');
   console.log('  ┌─────────────────────────────────────────────────┐');
   console.log('  │ 1. Log in to Costco Same-Day in the browser     │');
-  console.log('  │ 2. Come back to this terminal and press Enter   │');
+  console.log('  │ 2. Wait for the weekly savings page to load     │');
+  console.log('  │ 3. Return to this terminal and press Enter      │');
   console.log('  └─────────────────────────────────────────────────┘\n');
 
   const browser = await chromium.launch({
@@ -198,7 +215,7 @@ async function getOrCreateSession() {
   const state = await context.storageState();
   writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
   await browser.close();
-  console.log('  Session saved.\n');
+  console.log('  Session saved to browser-state.json\n');
   return state;
 }
 
@@ -232,16 +249,29 @@ async function scrapePage(storageState) {
   console.log(`Navigating to ${WEEKLY_URL}...`);
   await page.goto(WEEKLY_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
-  const redirected = page.url();
-  if (redirected.includes('?next=') || redirected.includes('/logon')) {
-    console.error('Still seeing auth wall — session may have expired.');
-    console.error('Delete browser-state.json and run again to re-login.');
+  // Try guest browsing if auth wall appears (fast path for pages that allow it)
+  if (page.url().includes('?next=') || page.url().includes('/logon')) {
+    console.log('  Auth wall detected. Trying guest browsing...');
+    const worked = await tryGuestBrowse(page);
+    if (!worked) {
+      console.error('  Guest browsing failed — authentication required.');
+      console.error('  Delete browser-state.json and re-run to log in.');
+      await browser.close();
+      return [];
+    }
+    console.log('  Browsing as guest.');
+  }
+
+  // Verify content loaded
+  const problem = await page.$('text="There was a problem loading this page"');
+  if (problem) {
+    console.error('  Page content failed to load — authentication may be required.');
+    console.error('  Delete browser-state.json and re-run to log in.');
     await browser.close();
     return [];
   }
 
   console.log('Page loaded. Scrolling to load all items...');
-
   await page.waitForTimeout(2000);
 
   let prevCount = 0;
@@ -331,7 +361,6 @@ async function scrapePage(storageState) {
       const imgEl =
         card.querySelector('img[src*="cloudfront"], img[src*="instacart"]') ||
         card.querySelector('img');
-
       const image = imgEl?.getAttribute('src') || null;
 
       const discountEl = card.querySelector(
@@ -430,16 +459,8 @@ function itemCard(item, badgeLabel, badgeClass) {
         <span class="card-badge ${badgeClass}">${badgeLabel}</span>
         <div class="card-name" title="${esc(item.name)}">${esc(item.name)}</div>
         <span class="card-price">${esc(item.price)}</span>
-        ${
-          item.originalPrice
-            ? `<span class="card-original">${esc(item.originalPrice)}</span>`
-            : ''
-        }
-        ${
-          item.discount
-            ? `<div class="card-discount">${esc(item.discount)}</div>`
-            : ''
-        }
+        ${item.originalPrice ? `<span class="card-original">${esc(item.originalPrice)}</span>` : ''}
+        ${item.discount ? `<div class="card-discount">${esc(item.discount)}</div>` : ''}
       </div>
     </div>`;
 }
@@ -476,44 +497,30 @@ function generateReport(prevSnapshot, currentProducts, diff, date) {
   .stat.removed .stat-value { color: #ff3b30; }
   .stat.changed .stat-value { color: #ff9500; }
   .stat.total .stat-value { color: #007aff; }
-
   h2 { font-size: 20px; font-weight: 600; margin: 36px 0 16px; padding-bottom: 10px; border-bottom: 2px solid #e5e5ea; }
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-    gap: 14px;
-  }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
   .card {
     background: #fff; border-radius: 14px; overflow: hidden;
     box-shadow: 0 1px 3px rgba(0,0,0,.1); transition: box-shadow .15s, transform .15s;
   }
   .card:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(0,0,0,.12); }
-  .card-img {
-    width: 100%; height: 200px; object-fit: contain;
-    background: #fafafa; padding: 14px;
-  }
-  .card-img-placeholder {
-    display: flex; align-items: center; justify-content: center;
-    color: #c7c7cc; font-size: 14px;
-  }
+  .card-img { width: 100%; height: 200px; object-fit: contain; background: #fafafa; padding: 14px; }
+  .card-img-placeholder { display: flex; align-items: center; justify-content: center; color: #c7c7cc; font-size: 14px; }
   .card-body { padding: 12px 16px 18px; }
   .card-name {
     font-size: 13px; font-weight: 500; line-height: 1.4; margin-bottom: 8px;
-    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-    overflow: hidden;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   }
   .card-price { font-size: 17px; font-weight: 700; }
   .card-original { font-size: 13px; color: #86868b; text-decoration: line-through; margin-left: 6px; }
   .card-discount { font-size: 12px; color: #30b158; font-weight: 600; margin-top: 4px; }
   .card-badge {
     display: inline-block; padding: 2px 8px; border-radius: 5px;
-    font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .3px;
-    margin-bottom: 8px;
+    font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .3px; margin-bottom: 8px;
   }
   .badge-new { background: #e8f8ed; color: #1b873b; }
   .badge-gone { background: #ffe5e5; color: #cc2936; }
   .badge-price { background: #fff3e0; color: #c26900; }
-
   .empty { color: #86868b; font-style: italic; padding: 12px 0; }
   .no-changes { text-align: center; padding: 60px 20px; color: #86868b; }
   .no-changes h3 { font-size: 22px; margin-bottom: 8px; color: #1d1d1f; }
@@ -538,41 +545,22 @@ ${
   hasChanges
     ? `
 <h2>New This Week &mdash; <span style="font-weight:400;font-size:14px;color:#30b158;">${added.length} added</span></h2>
-${
-  added.length === 0
-    ? '<p class="empty">No new items this week.</p>'
-    : `<div class="grid">${added.map((i) => itemCard(i, 'NEW', 'badge-new')).join('')}</div>`
-}
+${added.length === 0 ? '<p class="empty">No new items this week.</p>' : `<div class="grid">${added.map((i) => itemCard(i, 'NEW', 'badge-new')).join('')}</div>`}
 
 <h2>Gone This Week &mdash; <span style="font-weight:400;font-size:14px;color:#ff3b30;">${removed.length} removed</span></h2>
-${
-  removed.length === 0
-    ? '<p class="empty">No items removed this week.</p>'
-    : `<div class="grid" style="opacity:0.75">${removed.map((i) => itemCard(i, 'REMOVED', 'badge-gone')).join('')}</div>`
-}
+${removed.length === 0 ? '<p class="empty">No items removed this week.</p>' : `<div class="grid" style="opacity:0.75">${removed.map((i) => itemCard(i, 'REMOVED', 'badge-gone')).join('')}</div>`}
 
 <h2>Price Changes &mdash; <span style="font-weight:400;font-size:14px;color:#ff9500;">${priceChanged.length} changed</span></h2>
-${
-  priceChanged.length === 0
-    ? '<p class="empty">No price changes this week.</p>'
-    : `<div class="grid">${priceChanged
-        .map(
-          (i) => `
+${priceChanged.length === 0 ? '<p class="empty">No price changes this week.</p>' : `<div class="grid">${priceChanged.map((i) => `
     <div class="card">
-      ${
-        i.image
-          ? `<img class="card-img" src="${esc(i.image)}" alt="${esc(i.name)}" loading="lazy" onerror="this.style.display='none'">`
-          : '<div class="card-img card-img-placeholder">No image</div>'
-      }
+      ${i.image ? `<img class="card-img" src="${esc(i.image)}" alt="${esc(i.name)}" loading="lazy" onerror="this.style.display='none'">` : '<div class="card-img card-img-placeholder">No image</div>'}
       <div class="card-body">
         <span class="card-badge badge-price">PRICE CHANGE</span>
         <div class="card-name" title="${esc(i.name)}">${esc(i.name)}</div>
         <span class="card-price">${esc(i.newPrice)}</span>
         <span class="card-original">was ${esc(i.oldPrice)}</span>
       </div>
-    </div>`,
-        )
-        .join('')}</div>`
+    </div>`).join('')}</div>`
 }
 `
     : `
@@ -605,8 +593,6 @@ async function main() {
   mkdirSync(REPORTS_DIR, { recursive: true });
 
   const date = todayStr();
-  const args = process.argv.slice(2);
-  const reportOnly = args.includes('--report-only');
 
   console.log('╔══════════════════════════════════════════╗');
   console.log('║  Costco Same-Day Weekly Savings Watcher ║');
@@ -614,40 +600,24 @@ async function main() {
 
   const storageState = await getOrCreateSession();
 
-  if (reportOnly) {
-    const prev = loadPreviousSnapshot(null);
-    if (!prev) {
-      console.log('No previous snapshot found. Nothing to report on.');
-      process.exit(0);
-    }
-
-    const diff = diffSnapshots(prev.data, prev.data); // no-op diff
-    const reportPath = generateReport(prev, prev.data, { added: [], removed: [], priceChanged: [] }, date);
-    console.log(`Report: ${reportPath}`);
-    console.log(`  open "${reportPath}"`);
-    process.exit(0);
-  }
-
   console.log('Scraping weekly savings...');
   const products = await scrapePage(storageState);
 
   if (products.length === 0) {
-    console.error('\nNo products found. Possible causes:');
-    console.error('  - Session expired. Delete browser-state.json and re-run.');
-    console.error('  - Page structure changed. Try with DEBUG_BROWSER=1.');
-    console.error('  - Auth wall still present. Re-login needed.');
+    console.error('\nNo products found.');
+    console.error('Tip: run with DEBUG_BROWSER=1 node scrape.mjs to inspect.');
     process.exit(1);
   }
 
   const snapshotFile = `${date}.json`;
   const snapshotPath = join(SNAPSHOTS_DIR, snapshotFile);
   writeFileSync(snapshotPath, JSON.stringify(products, null, 2));
-  console.log(`  Snapshot saved: snapshots/${snapshotFile}  (${products.length} items)`);
+  console.log(`Snapshot saved: snapshots/${snapshotFile}  (${products.length} items)`);
 
   const prev = loadPreviousSnapshot(snapshotFile);
 
   if (prev) {
-    console.log(`\nComparing against: ${prev.file}`);
+    console.log(`Comparing against: ${prev.file}`);
     const diff = diffSnapshots(prev.data, products);
 
     const lines = [];
@@ -657,10 +627,10 @@ async function main() {
     console.log(`  ${lines.join(', ') || 'no changes'}`);
 
     const reportPath = generateReport(prev, products, diff, date);
-    console.log(`\n  Report: reports/${date}.html`);
-    console.log(`  View:  open "${reportPath}"\n`);
+    console.log(`\nReport: reports/${date}.html`);
+    console.log(`  open "${reportPath}"\n`);
   } else {
-    console.log('\n  First snapshot saved. Run again later to detect changes.\n');
+    console.log('First snapshot saved. Run again later to detect changes.\n');
 
     const reportPath = generateReport(
       null,
@@ -668,8 +638,8 @@ async function main() {
       { added: [], removed: [], priceChanged: [] },
       date,
     );
-    console.log(`  Browse report: reports/${date}.html`);
-    console.log(`  View:  open "${reportPath}"\n`);
+    console.log(`Browse report: reports/${date}.html`);
+    console.log(`  open "${reportPath}"\n`);
   }
 }
 

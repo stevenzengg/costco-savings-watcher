@@ -1,0 +1,13 @@
+{
+  "name": "costco-savings-watcher",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Track Costco Same-Day Weekly Savings changes — scrape, diff, and visualize item rotations",
+  "scripts": {
+    "scrape": "node scrape.mjs",
+    "report": "node scrape.mjs --report-only"
+  },
+  "dependencies": {
+    "playwright": "^1.52.0"
+  }
+}

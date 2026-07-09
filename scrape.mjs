@@ -1,28 +1,16 @@
 #!/usr/bin/env node
 
 import { chromium } from 'playwright';
-import { execSync } from 'child_process';
-import { createDecipheriv, pbkdf2Sync } from 'crypto';
-import {
-  existsSync, readFileSync, writeFileSync, mkdirSync,
-  copyFileSync, readdirSync, unlinkSync,
-} from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { homedir } from 'os';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const STATE_FILE = join(__dirname, 'browser-state.json');
 const SNAPSHOTS_DIR = join(__dirname, 'snapshots');
 const REPORTS_DIR = join(__dirname, 'reports');
 
-const WEEKLY_URL =
-  process.env.WEEKLY_SAVINGS_URL ||
-  'https://sameday.costco.com/store/costco/collections/weekly-savings';
-
-const CHROME_COOKIES_DB =
-  process.env.CHROME_COOKIES_DB ||
-  join(homedir(), 'Library/Application Support/Google/Chrome/Default/Cookies');
+const BASE_URL = 'https://sameday.costco.com';
+const SAVINGS_URL = `${BASE_URL}/store/costco/collections/rc-weekly-savings`;
 
 const HEADLESS = !process.env.DEBUG_BROWSER;
 
@@ -30,191 +18,34 @@ function todayStr() {
   return new Date().toISOString().split('T')[0];
 }
 
-// ---------------------------------------------------------------------------
-// Chrome cookie extraction (macOS Keychain + SQLite + AES-128-CBC)
-// ---------------------------------------------------------------------------
-
-function getChromeKey() {
-  try {
-    return execSync(
-      'security find-generic-password -w -s "Chrome Safe Storage" 2>/dev/null',
-      { encoding: 'utf8', timeout: 5000 },
-    ).trim();
-  } catch {
-    return null;
-  }
-}
-
-function decryptChromeValue(encryptedHex, rawKey) {
-  if (!encryptedHex || encryptedHex.length < 6) return null;
-  const encrypted = Buffer.from(encryptedHex, 'hex');
-  const prefix = encrypted.slice(0, 3).toString('ascii');
-
-  if (prefix === 'v10') {
-    const ciphertext = encrypted.slice(3);
-    const salt = Buffer.from('saltysalt');
-    const iv = Buffer.from('                ');
-    const key = pbkdf2Sync(rawKey, salt, 1003, 16, 'sha1');
-    try {
-      const decipher = createDecipheriv('aes-128-cbc', key, iv);
-      decipher.setAutoPadding(true);
-      return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-    } catch {
-      return null;
-    }
-  }
-
-  return null;
-}
-
-function extractChromeCookies() {
-  if (!existsSync(CHROME_COOKIES_DB)) {
-    console.log(`  Chrome cookies DB not found at: ${CHROME_COOKIES_DB}`);
-    return [];
-  }
-
-  const key = getChromeKey();
-  if (!key) {
-    console.log('  Could not read Chrome encryption key from Keychain.');
-    console.log('  (When run from a terminal, macOS will prompt for Keychain access.)');
-    return [];
-  }
-
-  const tmpDb = '/tmp/_costco_watcher_cookies.db';
-  try {
-    copyFileSync(CHROME_COOKIES_DB, tmpDb);
-  } catch (e) {
-    console.log(`  Could not copy Chrome cookies DB: ${e.message}`);
-    return [];
-  }
-
-  try {
-    const sql =
-      `SELECT host_key, name, encrypted_value, path, expires_utc, is_secure, is_httponly
-       FROM cookies
-       WHERE host_key LIKE '%costco%'
-          OR host_key LIKE '%instacart%'
-          OR host_key LIKE '%sameday%'`;
-
-    const raw = execSync(`sqlite3 "${tmpDb}" "${sql}"`, {
-      encoding: 'utf8',
-      timeout: 5000,
-    });
-
-    const cookies = [];
-    for (const line of raw.trim().split('\n')) {
-      if (!line) continue;
-      const parts = line.split('|');
-      if (parts.length < 7) continue;
-
-      const [domain, name, encVal, path, expires, secure, httpOnly] = parts;
-      const value = decryptChromeValue(encVal, key);
-      if (!value) continue;
-
-      const expiresNum = parseInt(expires, 10);
-      const unixExpires = expiresNum
-        ? Math.floor(expiresNum / 1000000 - 11644473600)
-        : -1;
-
-      if (unixExpires > 0 && unixExpires < Date.now() / 1000) continue;
-
-      cookies.push({
-        name,
-        value,
-        domain,
-        path: path || '/',
-        expires: unixExpires,
-        httpOnly: httpOnly === '1',
-        secure: secure === '1',
-        sameSite: 'Lax',
-      });
-    }
-
-    return cookies;
-  } catch (e) {
-    console.log(`  SQLite query failed: ${e.message}`);
-    return [];
-  } finally {
-    try { unlinkSync(tmpDb); } catch {}
-  }
-}
-
-function cookiesToStorageState(cookies) {
-  const relevant = cookies.filter(
-    (c) =>
-      c.domain &&
-      (c.domain.includes('costco') ||
-        c.domain.includes('instacart') ||
-        c.domain.includes('sameday')),
-  );
-  return { cookies: relevant, origins: [] };
-}
-
-// ---------------------------------------------------------------------------
-// Session bootstrap — three-tier: saved state > Chrome cookies > interactive
-// ---------------------------------------------------------------------------
-
-async function getOrCreateSession() {
-  // Tier 1: saved state from previous run
-  if (existsSync(STATE_FILE)) {
-    console.log('Using saved browser session from browser-state.json');
-    return JSON.parse(readFileSync(STATE_FILE, 'utf8'));
-  }
-
-  // Tier 2: extract Chrome cookies
-  console.log('No saved session. Extracting Costco cookies from Chrome...');
-  const chromeCookies = extractChromeCookies();
-
-  if (chromeCookies.length > 0) {
-    console.log(`  Extracted ${chromeCookies.length} relevant cookies.`);
-    const state = cookiesToStorageState(chromeCookies);
-    writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
-    console.log('  Session saved to browser-state.json\n');
-    return state;
-  }
-
-  // Tier 3: interactive login
-  console.log('\n  Could not extract cookies from Chrome automatically.');
-  console.log('  Opening visible browser for one-time login...\n');
-  console.log('  ┌─────────────────────────────────────────────────┐');
-  console.log('  │ 1. Sign in with your Costco account             │');
-  console.log('  │ 2. Wait for the weekly savings page to load     │');
-  console.log('  │ 3. Return to this terminal and press Enter      │');
-  console.log('  └─────────────────────────────────────────────────┘\n');
-
-  const browser = await chromium.launch({
-    headless: false,
-    channel: 'chrome',
-    args: ['--disable-blink-features=AutomationControlled'],
+async function launchPage(browser) {
+  const context = await browser.newContext({
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
   });
-
-  const context = await browser.newContext();
   const page = await context.newPage();
-  await page.goto(WEEKLY_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-
-  // Auto-click "Sign in via Costco.com" to skip the auth wall
-  const signInBtn = await page.$('button:has-text("Sign in via Costco.com")');
-  if (signInBtn) {
-    await signInBtn.click();
-    await page.waitForTimeout(3000);
-  }
-
-  await new Promise((resolve) => {
-    process.stdin.once('data', () => resolve());
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => false });
   });
-
-  const state = await context.storageState();
-  writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
-  await browser.close();
-  console.log('  Session saved to browser-state.json\n');
-  return state;
+  return page;
 }
 
-// ---------------------------------------------------------------------------
-// Scraper
-// ---------------------------------------------------------------------------
+async function browseAsGuest(page) {
+  await page.goto(BASE_URL, { waitUntil: 'domcontentloaded', timeout: 20000 });
+  await page.waitForTimeout(1500);
 
-async function scrapePage(storageState) {
+  const guestBtn = await page.$('button:has-text("Browse as a guest")');
+  if (!guestBtn) {
+    console.error('  Could not find "Browse as a guest" button.');
+    return false;
+  }
+
+  await guestBtn.click();
+  await page.waitForTimeout(3000);
+  return true;
+}
+
+async function scrapePage() {
   const browser = await chromium.launch({
     headless: HEADLESS,
     channel: 'chrome',
@@ -225,33 +56,23 @@ async function scrapePage(storageState) {
     ],
   });
 
-  const context = await browser.newContext({
-    storageState,
-    userAgent:
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
-  });
+  const page = await launchPage(browser);
 
-  const page = await context.newPage();
-
-  await page.addInitScript(() => {
-    Object.defineProperty(navigator, 'webdriver', { get: () => false });
-  });
-
-  console.log(`Navigating to ${WEEKLY_URL}...`);
-  await page.goto(WEEKLY_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
-
-  if (page.url().includes('?next=') || page.url().includes('/logon')) {
-    console.error('  Auth wall detected — session may be expired or invalid.');
-    console.error('  Delete browser-state.json and re-run to create a fresh session.');
+  // Browse as guest first to establish session
+  console.log('Browsing as guest...');
+  const ok = await browseAsGuest(page);
+  if (!ok) {
     await browser.close();
     return [];
   }
 
-  // Verify content loaded
+  // Navigate to the actual weekly savings page
+  console.log(`Navigating to ${SAVINGS_URL}...`);
+  await page.goto(SAVINGS_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
+
   const problem = await page.$('text="There was a problem loading this page"');
   if (problem) {
-    console.error('  Page content failed to load — authentication may be required.');
-    console.error('  Delete browser-state.json and re-run to log in.');
+    console.error('  Page content failed to load.');
     await browser.close();
     return [];
   }
@@ -268,7 +89,7 @@ async function scrapePage(storageState) {
   while (stable < 3 && scrolls < maxScrolls) {
     scrolls++;
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(1200);
 
     const currentCount = await page.evaluate(
       () => document.querySelectorAll('img[src*="cloudfront"]').length,
@@ -296,91 +117,60 @@ async function scrapePage(storageState) {
   console.log(`  Found ${prevCount} product images. Extracting...`);
 
   const products = await page.evaluate(() => {
-    const priceRe = /\$\s*\d+(?:[.]\d{2})?/;
     const items = [];
     const seen = new Set();
 
-    // Strategy: find product images, climb up to find the card container
-    const prodImgs = [...document.querySelectorAll('img[src*="cloudfront"]')].filter(
-      (img) => img.width > 80 && img.height > 80,
-    );
+    // Product cards are <a> tags containing cloudfront images.
+    // The href attribute is set dynamically by React — use .href property.
+    const prodLinks = [
+      ...document.querySelectorAll('a'),
+    ].filter((a) => a.querySelector('img[src*="cloudfront"]'));
 
-    for (const img of prodImgs) {
-      // Climb up to find a card-size container (at least this img's height tall)
-      let card = img;
-      for (let i = 0; i < 6; i++) {
-        const parent = card.parentElement;
-        if (!parent || parent === document.body) break;
-        // Stop when we hit a grid/list container that holds multiple cards
-        if (parent.children.length > 1 && parent.children.length < 100) {
-          card = parent;
-        } else {
-          break;
-        }
-      }
-      // Walk back to the nearest containing "card" div
-      card = img.closest('div') || img;
-      for (let i = 0; i < 4; i++) {
-        if (!card.parentElement || card.parentElement === document.body) break;
-        card = card.parentElement;
-      }
+    for (const link of prodLinks) {
+      const text = link.innerText || '';
 
-      // Get the high-res image URL (strip size params if present)
-      let image = img.getAttribute('src') || '';
-      // Instacart image URLs often have size params; try to get original quality
-      const srcSet = img.getAttribute('srcset');
-      if (srcSet) {
-        const candidates = srcSet.split(',').map((s) => s.trim().split(' ')[0]);
-        const largest = candidates[candidates.length - 1];
-        if (largest) image = largest;
-      }
-
-      // Extract all text content within the card
-      const allText = card.textContent || '';
-
-      // Find prices
-      const prices = allText.match(priceRe) || [];
-
-      // The sale price is usually the last price mentioned
-      const price = prices.length > 0 ? prices[prices.length - 1] : null;
-      const originalPrice = prices.length > 1 ? prices[0] : null;
-
+      // Extract sale price
+      const currentMatch = text.match(/Current price:\s*(\$\s*\d+(?:[.]\d{2})?)/i);
+      const price = currentMatch ? currentMatch[1].replace(/\s/g, '') : null;
       if (!price) continue;
 
-      // Find name: text that isn't a price
-      // Walk the card's text nodes to find the longest non-price text
-      const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT, null, false);
-      let longestText = '';
-      while (walker.nextNode()) {
-        const t = walker.currentNode.textContent.trim();
-        if (t && !priceRe.test(t) && t.length > longestText.length && t.length > 3 && t.length < 200) {
-          longestText = t;
+      // Extract original price
+      const origMatch = text.match(/Original Price:\s*(\$\s*\d+(?:[.]\d{2})?)/i);
+      const originalPrice = origMatch ? origMatch[1].replace(/\s/g, '') : null;
+
+      // Extract discount
+      const discountMatch = text.match(/\$\s*(\d+(?:[.]\d{2})?)\s*off/i);
+      const discount = discountMatch ? `$${discountMatch[1]} off` : null;
+
+      // Extract name — the longest meaningful line after stripping prices and "Add"
+      const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+      let name = '';
+      for (const line of lines) {
+        if (
+          !line.startsWith('Current price') &&
+          !line.startsWith('Original Price') &&
+          !line.match(/^\$\d+(?:[.]\d{2})?$/) &&
+          !line.match(/^\$\s*\d+(?:[.]\d{2})?\s*off$/i) &&
+          line !== 'Add' &&
+          line.length > name.length
+        ) {
+          name = line;
         }
       }
-      const name = longestText || 'Unknown Item';
-
-      if (seen.has(name)) continue;
+      if (!name || name.length < 3 || seen.has(name)) continue;
       seen.add(name);
 
-      // Find discount: text with "%", "save", "off" near prices
-      const discountRe = /(\d+%\s*(?:off)?|save\s*\$\s*\d+(?:[.]\d{2})?|\$\s*\d+(?:[.]\d{2})?\s*off)/i;
-      const discountMatch = allText.match(discountRe);
-      const discount = discountMatch ? discountMatch[0] : null;
-
-      // Don't duplicate the sale price as original
-      const finalOriginal = originalPrice && originalPrice !== price ? originalPrice : null;
-
-      // Find product link
-      const linkEl = card.querySelector('a[href*="/product/"]');
-      const link = linkEl ? linkEl.href : '';
+      // Find product image within the link
+      const img = link.querySelector('img[src*="cloudfront"]');
+      const image = img ? img.getAttribute('src') || '' : '';
 
       items.push({
         name,
         price,
-        originalPrice: finalOriginal,
+        originalPrice: originalPrice && originalPrice !== price ? originalPrice : null,
         discount,
         image,
-        link,
+        link: link.href,
       });
     }
 
@@ -599,10 +389,8 @@ async function main() {
   console.log('║  Costco Same-Day Weekly Savings Watcher ║');
   console.log('╚══════════════════════════════════════════╝\n');
 
-  const storageState = await getOrCreateSession();
-
-  console.log('Scraping weekly savings...');
-  const products = await scrapePage(storageState);
+  console.log('Scraping weekly savings (guest browsing — no login needed)...');
+  const products = await scrapePage();
 
   if (products.length === 0) {
     console.error('\nNo products found.');

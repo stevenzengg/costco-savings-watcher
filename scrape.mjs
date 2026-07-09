@@ -193,7 +193,7 @@ async function getOrCreateSession() {
   console.log('\n  Could not extract cookies from Chrome automatically.');
   console.log('  Opening visible browser for one-time login...\n');
   console.log('  ┌─────────────────────────────────────────────────┐');
-  console.log('  │ 1. Log in to Costco Same-Day in the browser     │');
+  console.log('  │ 1. Sign in with your Costco account             │');
   console.log('  │ 2. Wait for the weekly savings page to load     │');
   console.log('  │ 3. Return to this terminal and press Enter      │');
   console.log('  └─────────────────────────────────────────────────┘\n');
@@ -207,6 +207,13 @@ async function getOrCreateSession() {
   const context = await browser.newContext();
   const page = await context.newPage();
   await page.goto(WEEKLY_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+
+  // Auto-click "Sign in via Costco.com" to skip the auth wall
+  const signInBtn = await page.$('button:has-text("Sign in via Costco.com")');
+  if (signInBtn) {
+    await signInBtn.click();
+    await page.waitForTimeout(3000);
+  }
 
   await new Promise((resolve) => {
     process.stdin.once('data', () => resolve());

@@ -240,7 +240,7 @@ function esc(s) {
 
 function itemCard(item, badgeLabel, badgeClass) {
   const imageHtml = item.image
-    ? `<img class="card-img" src="${esc(item.image)}" alt="${esc(item.name)}" loading="lazy" onerror="this.style.display='none'">`
+    ? `<a href="${esc(item.link)}" target="_blank" rel="noopener"><img class="card-img" src="${esc(item.image)}" alt="${esc(item.name)}" loading="lazy" onerror="this.style.display='none'"></a>`
     : '<div class="card-img card-img-placeholder">No image</div>';
 
   return `
@@ -248,7 +248,7 @@ function itemCard(item, badgeLabel, badgeClass) {
       ${imageHtml}
       <div class="card-body">
         <span class="card-badge ${badgeClass}">${badgeLabel}</span>
-        <div class="card-name" title="${esc(item.name)}">${esc(item.name)}</div>
+        <a href="${esc(item.link)}" target="_blank" rel="noopener" class="card-link"><div class="card-name" title="${esc(item.name)}">${esc(item.name)}</div></a>
         <span class="card-price">${esc(item.price)}</span>
         ${item.originalPrice ? `<span class="card-original">${esc(item.originalPrice)}</span>` : ''}
         ${item.discount ? `<div class="card-discount">${esc(item.discount)}</div>` : ''}
@@ -302,6 +302,7 @@ function generateReport(prevSnapshot, currentProducts, diff, date) {
     font-size: 13px; font-weight: 500; line-height: 1.4; margin-bottom: 8px;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   }
+  .card-link { text-decoration: none; color: inherit; }
   .card-price { font-size: 17px; font-weight: 700; }
   .card-original { font-size: 13px; color: #86868b; text-decoration: line-through; margin-left: 6px; }
   .card-discount { font-size: 12px; color: #30b158; font-weight: 600; margin-top: 4px; }

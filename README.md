@@ -36,7 +36,7 @@ npm run scrape
 
 ### `npm run report`
 
-Regenerates the HTML report from the latest snapshot without re-scraping. Useful for re-reading the most recent data without hitting the page again.
+Opens the latest HTML report from `reports/` in your default browser. Does not scrape or modify any data.
 
 ```bash
 npm run report
@@ -88,5 +88,5 @@ npm run scrape
 npm run scrape
 
 # View the latest report
-open reports/$(date +%Y-%m-%d).html
+npm run report
 ```

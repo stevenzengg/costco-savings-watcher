@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import { chromium } from 'playwright';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 'fs';
+import { execSync } from 'child_process';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -46,6 +46,7 @@ async function browseAsGuest(page) {
 }
 
 async function scrapePage() {
+  const { chromium } = await import('playwright');
   const browser = await chromium.launch({
     headless: HEADLESS,
     channel: 'chrome',
@@ -381,6 +382,28 @@ ${priceChanged.length === 0 ? '<p class="empty">No price changes this week.</p>'
 // ---------------------------------------------------------------------------
 
 async function main() {
+  if (process.argv.includes('--report-only')) {
+    if (!existsSync(REPORTS_DIR)) {
+      console.error('No reports directory found. Run a scrape first: npm run scrape');
+      process.exit(1);
+    }
+
+    const reports = readdirSync(REPORTS_DIR)
+      .filter((f) => f.endsWith('.html'))
+      .sort()
+      .reverse();
+
+    if (reports.length === 0) {
+      console.error('No report files found in reports/. Run a scrape first: npm run scrape');
+      process.exit(1);
+    }
+
+    const latest = join(REPORTS_DIR, reports[0]);
+    console.log(`Opening latest report: ${latest}`);
+    execSync(`open "${latest}"`);
+    process.exit(0);
+  }
+
   mkdirSync(SNAPSHOTS_DIR, { recursive: true });
   mkdirSync(REPORTS_DIR, { recursive: true });
 
